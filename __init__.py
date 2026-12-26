@@ -1,5 +1,6 @@
 import bpy
 import re
+import numpy as np
 
 
 # ------------------------------------------------------------------------
@@ -100,6 +101,61 @@ def curves_have_matching_topology(src_curve, tgt_curve):
 
 
 # ------------------------------------------------------------------------
+# Shapekey data helpers
+# ------------------------------------------------------------------------
+def source_objects(context):
+    """Selected objects other than the active (target) one."""
+    target = context.view_layer.objects.active
+    return [o for o in context.selected_objects if o != target]
+
+
+def wanted_key_name(context):
+    """Name typed/picked in the 'Only' field, or None to copy every shapekey."""
+    name = context.scene.single_shapekey.strip()
+    return name or None
+
+
+def mesh_edges_match(mesh_a, mesh_b):
+    """Same vertex count does not guarantee the same vertex order. Comparing edges catches most mismatches."""
+    if len(mesh_a.edges) != len(mesh_b.edges):
+        return False
+    a = np.empty(len(mesh_a.edges) * 2, dtype=np.int32)
+    b = np.empty(len(mesh_b.edges) * 2, dtype=np.int32)
+    mesh_a.edges.foreach_get("vertices", a)
+    mesh_b.edges.foreach_get("vertices", b)
+    a = np.sort(a.reshape(-1, 2), axis=1)
+    b = np.sort(b.reshape(-1, 2), axis=1)
+    a = a[np.lexsort((a[:, 1], a[:, 0]))]
+    b = b[np.lexsort((b[:, 1], b[:, 0]))]
+    return bool(np.array_equal(a, b))
+
+
+def copy_mesh_key_delta(src_block, src_ref, new_block, tgt_ref):
+    """
+    Copy what the shapekey *changes* (its offset from the key it is relative to) onto the
+    target's own rest shape. Copying absolute positions instead makes the target explode
+    as soon as its rest shape is not exactly the same as the source's.
+    """
+    count = len(src_block.data) * 3
+    src = np.empty(count, dtype=np.float32)
+    ref = np.empty(count, dtype=np.float32)
+    base = np.empty(count, dtype=np.float32)
+    src_block.data.foreach_get("co", src)
+    src_ref.data.foreach_get("co", ref)
+    tgt_ref.data.foreach_get("co", base)
+    new_block.data.foreach_set("co", base + (src - ref))
+
+
+def copy_curve_key_delta(src_block, src_ref, new_block, tgt_ref):
+    """Same as copy_mesh_key_delta, for curve points (Bezier points also carry two handles)."""
+    for i in range(min(len(src_block.data), len(new_block.data))):
+        for attr in ("co", "handle_left", "handle_right"):
+            if hasattr(new_block.data[i], attr) and hasattr(src_block.data[i], attr):
+                delta = getattr(src_block.data[i], attr) - getattr(src_ref.data[i], attr)
+                setattr(new_block.data[i], attr, getattr(tgt_ref.data[i], attr) + delta)
+
+
+# ------------------------------------------------------------------------
 # UI
 # ------------------------------------------------------------------------
 class ShapekeyTransferPanel(bpy.types.Panel):
@@ -121,6 +177,14 @@ class ShapekeyTransferPanel(bpy.types.Panel):
         col = sk_box.column(align=True)
         col.prop(context.scene, "name_only", text="Name Only")
         col.prop(context.scene, "active_only", text="Active Only")
+
+        # Pick one shapekey to copy. Left empty, all of them are copied.
+        key_owner = next((o.data.shape_keys for o in source_objects(context)
+                          if o.type in {'MESH', 'CURVE'} and o.data.shape_keys), None)
+        if key_owner:
+            col.prop_search(context.scene, "single_shapekey", key_owner, "key_blocks", text="Only", icon='SHAPEKEY_DATA')
+        else:
+            col.prop(context.scene, "single_shapekey", text="Only", icon='SHAPEKEY_DATA')
         col.operator("object.shapekey_transfer", text="Copy Shape keys", icon="COPYDOWN")
         col.operator("object.shapekey_animation_transfer", text="Copy Animation", icon="ANIM")
         col.operator("object.vertexgroup_transfer", text="Copy Vertex Groups", icon="GROUP_VERTEX")
@@ -239,6 +303,7 @@ class ShapekeyTransferOperator(bpy.types.Operator):
 
         name_only = context.scene.name_only
         active_only = context.scene.active_only
+        only_name = wanted_key_name(context)
 
         is_curve = (target_object.type == 'CURVE')
         target_data = target_object.data
@@ -264,13 +329,19 @@ class ShapekeyTransferOperator(bpy.types.Operator):
                     self.report({'ERROR'},
                         f"'{src.name}' has a different vertex count ({len(src.data.vertices)} vs {target_vert_count}).")
                     return {'CANCELLED'}
+                if not name_only and not mesh_edges_match(src.data, target_data):
+                    self.report({'WARNING'},
+                        f"'{src.name}' and '{target_object.name}' have the same vertex count but are not built the same way "
+                        f"(different vertex order or edges). The copied shapekeys will probably look scrambled.")
 
         # Create Basis if missing
         if target_data.shape_keys is None:
             target_object.shape_key_add(name="Basis", from_mix=False)
 
         target_keys = target_data.shape_keys
+        target_ref = target_keys.reference_key
         copied_count = 0
+        found_only = False
 
         for src_object in sources:
             src_data = src_object.data
@@ -281,8 +352,12 @@ class ShapekeyTransferOperator(bpy.types.Operator):
             src_keys = src_data.shape_keys
 
             for src_block in src_keys.key_blocks:
-                if src_block.name == "Basis":
+                # The first key is the rest shape (usually "Basis", but not always named that way)
+                if src_block == src_keys.reference_key:
                     continue
+                if only_name and src_block.name != only_name:
+                    continue
+                found_only = True
                 if active_only and src_block.mute:
                     continue
 
@@ -301,25 +376,28 @@ class ShapekeyTransferOperator(bpy.types.Operator):
 
                 # Copy deformation data if not name-only
                 if not name_only:
-                    if is_curve:
-                        # Curve
-                        for s_src, s_tgt in zip(src_data.splines, target_data.splines):
-                            if s_src.type == 'BEZIER':
-                                for pt_src, pt_tgt in zip(s_src.bezier_points, s_tgt.bezier_points):
-                                    pt_idx = pt_src.index if hasattr(pt_src, 'index') else pt_tgt.index
-                                    new_block.data[pt_idx].co = src_block.data[pt_idx].co
-                                    new_block.data[pt_idx].handle_left = src_block.data[pt_idx].handle_left
-                                    new_block.data[pt_idx].handle_right = src_block.data[pt_idx].handle_right
-                            else:
-                                for pt_src, pt_tgt in zip(s_src.points, s_tgt.points):
-                                    pt_idx = pt_src.index if hasattr(pt_src, 'index') else pt_tgt.index
-                                    new_block.data[pt_idx].co = src_block.data[pt_idx].co
+                    src_ref = src_block.relative_key or src_keys.reference_key
+
+                    # Keep "relative to" when the same key exists on the target
+                    tgt_rel = target_keys.key_blocks.get(src_ref.name) if src_ref != src_keys.reference_key else None
+                    if tgt_rel is not None and tgt_rel != new_block:
+                        new_block.relative_key = tgt_rel
                     else:
-                        # Mesh
-                        for i, vert in enumerate(src_block.data):
-                            new_block.data[i].co = vert.co
+                        tgt_rel = target_ref
+
+                    if is_curve:
+                        copy_curve_key_delta(src_block, src_ref, new_block, tgt_rel)
+                    else:
+                        copy_mesh_key_delta(src_block, src_ref, new_block, tgt_rel)
 
                 copied_count += 1
+
+        if only_name and not found_only:
+            self.report({'WARNING'}, f"No shapekey named '{only_name}' on the selected source object(s).")
+            return {'CANCELLED'}
+
+        if not is_curve:
+            target_data.update()
 
         self.report({'INFO'}, f"Copied {copied_count} shapekey(s) to '{target_object.name}'.")
         return {'FINISHED'}
@@ -457,6 +535,7 @@ class ShapekeyAnimationTransferOperator(bpy.types.Operator):
         copied_curves = 0
         skipped_curves = 0
         active_only = context.scene.active_only
+        only_name = wanted_key_name(context)
 
         for src in sources:
             key_src = src.data.shape_keys
@@ -481,6 +560,9 @@ class ShapekeyAnimationTransferOperator(bpy.types.Operator):
                     continue
 
                 key_name = match.group(1)
+
+                if only_name and key_name != only_name:
+                    continue
 
                 # Check if key exists in source
                 if key_name not in key_src.key_blocks:
@@ -559,7 +641,7 @@ class ShapekeyZeroOperator(bpy.types.Operator):
 
         count = 0
         for block in obj.data.shape_keys.key_blocks:
-            if block.name == "Basis":
+            if block == obj.data.shape_keys.reference_key:
                 continue
             block.value = 0.0
             count += 1
@@ -779,6 +861,11 @@ def register():
         description="Only copy unmuted (active) shape keys and their animations",
         default=False
     )
+    bpy.types.Scene.single_shapekey = bpy.props.StringProperty(
+        name="Only",
+        description="Copy only this shape key (and its animation). Leave empty to copy all of them",
+        default=""
+    )
 
     bpy.utils.register_class(ShapekeyTransferPanel)
     bpy.utils.register_class(ShapekeyTransferOperator)
@@ -791,6 +878,7 @@ def register():
 def unregister():
     del bpy.types.Scene.name_only
     del bpy.types.Scene.active_only
+    del bpy.types.Scene.single_shapekey
 
     bpy.utils.unregister_class(ShapekeyTransferPanel)
     bpy.utils.unregister_class(ShapekeyTransferOperator)
